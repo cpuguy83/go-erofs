@@ -912,9 +912,11 @@ type file struct {
 	nid   uint64
 	ftype fs.FileMode
 
-	// Mutable fields, open file should not be accessed concurrently
-	offset int64  // current offset for read operations
-	info   *inode // cached inode
+	// Mutable fields
+	offset   int64     // current offset for sequential Read operations
+	info     *inode    // cached inode
+	infoOnce sync.Once // protects first readInfo call
+	infoErr  error     // error from first readInfo call
 }
 
 func (b *file) readInfo() (ino *inode, err error) {
@@ -1019,7 +1021,7 @@ func (b *file) readInfo() (ino *inode, err error) {
 // including extended attributes. The cached block is released since
 // stat callers do not need inline data.
 func (b *file) statInfo() (*fileInfo, error) {
-	ino, err := b.readInfo()
+	ino, err := b.ensureInfo()
 	if err != nil {
 		return nil, err
 	}
@@ -1059,8 +1061,50 @@ func (b *file) Stat() (fs.FileInfo, error) {
 	return b.statInfo()
 }
 
+// ensureInfo initializes the inode info exactly once, safe for concurrent use.
+func (b *file) ensureInfo() (*inode, error) {
+	b.infoOnce.Do(func() {
+		b.info, b.infoErr = b.readInfo()
+	})
+	return b.info, b.infoErr
+}
+
+// ReadAt implements io.ReaderAt. It is safe for concurrent use.
+func (b *file) ReadAt(p []byte, off int64) (int, error) {
+	fi, err := b.ensureInfo()
+	if err != nil {
+		return 0, err
+	}
+
+	if off >= fi.size {
+		return 0, io.EOF
+	}
+
+	var n int
+	for len(p) > 0 {
+		if off >= fi.size {
+			return n, io.EOF
+		}
+		blk, err := b.img.loadBlock(fi, off)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return n, io.EOF
+			}
+			return n, err
+		}
+		buf := blk.bytes()
+		copied := copy(p, buf)
+		n += copied
+		p = p[copied:]
+		off += int64(copied)
+
+		b.img.putBlock(blk)
+	}
+	return n, nil
+}
+
 func (b *file) Read(p []byte) (int, error) {
-	fi, err := b.readInfo()
+	fi, err := b.ensureInfo()
 	if err != nil {
 		return 0, err
 	}

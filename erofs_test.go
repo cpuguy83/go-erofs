@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -54,6 +55,22 @@ func TestErofs(t *testing.T) {
 		erofstest.LargeFile.Run(t, erofstest.MkfsErofs(fmt.Sprintf("--chunksize=%d", minChunk)))
 	})
 
+	// ReadAt on files of various sizes.
+	t.Run("ReadAtSizes", func(t *testing.T) {
+		for _, cc := range []struct {
+			name string
+			conv erofstest.Converter
+		}{
+			{"default", erofstest.MkfsErofs()},
+			{fmt.Sprintf("chunk-%d", minChunk), erofstest.MkfsErofs(fmt.Sprintf("--chunksize=%d", minChunk))},
+			{fmt.Sprintf("chunk-%d", minChunk*2), erofstest.MkfsErofs(fmt.Sprintf("--chunksize=%d", minChunk*2))},
+		} {
+			t.Run(cc.name, func(t *testing.T) {
+				erofstest.ReadAtSizes.Run(t, cc.conv)
+			})
+		}
+	})
+
 	// Sparse files require --chunksize and produce images under 1MB
 	// despite 30MB of logical content.
 	t.Run("SparseFiles", func(t *testing.T) {
@@ -97,6 +114,67 @@ func TestErofs(t *testing.T) {
 			t.Fatalf("expected ErrNotImplemented, got %v", err)
 		}
 	})
+}
+
+// TestReadAtConcurrent verifies that concurrent ReadAt calls on the same
+// file do not race or corrupt data.
+func TestReadAtConcurrent(t *testing.T) {
+	if _, err := erofstest.CheckMkfsVersion("1.0"); err != nil {
+		t.Skipf("skipping: %v", err)
+	}
+
+	size := 2 * 1024 * 1024 // 2MB
+	tc := erofstest.TarContext{}.WithModTime(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+	wt := erofstest.TarAll(
+		tc.File("/data.bin", erofstest.GenerateContent(size), 0644),
+	)
+
+	minChunk := os.Getpagesize()
+	fsys := erofstest.MkfsErofs(fmt.Sprintf("--chunksize=%d", minChunk))(t, wt)
+
+	f, err := fsys.Open("data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	ra, ok := f.(io.ReaderAt)
+	if !ok {
+		t.Fatal("file does not implement io.ReaderAt")
+	}
+
+	// Launch concurrent readers at different offsets.
+	const goroutines = 8
+	errs := make(chan error, goroutines)
+	for g := range goroutines {
+		go func() {
+			off := (size / goroutines) * g
+			readLen := 64 * 1024
+			if off+readLen > size {
+				readLen = size - off
+			}
+			buf := make([]byte, readLen)
+			n, err := ra.ReadAt(buf, int64(off))
+			if err != nil && err != io.EOF {
+				errs <- fmt.Errorf("ReadAt(%d): %v", off, err)
+				return
+			}
+			for i := range buf[:n] {
+				want := byte((off + i) % 251)
+				if buf[i] != want {
+					errs <- fmt.Errorf("mismatch at offset %d: got %d, want %d", off+i, buf[i], want)
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+
+	for range goroutines {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 func BenchmarkLookup(b *testing.B) {

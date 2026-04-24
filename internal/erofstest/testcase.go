@@ -432,6 +432,12 @@ func generateContent(size int) []byte {
 	return data
 }
 
+// GenerateContent returns deterministic test content of the given size.
+// Each byte is i % 251.
+func GenerateContent(size int) []byte {
+	return generateContent(size)
+}
+
 // verifyContent checks a file matches the expected deterministic pattern.
 func verifyContent(t testing.TB, fsys fs.FS, name string, size int) {
 	t.Helper()
@@ -473,7 +479,99 @@ func verifyContent(t testing.TB, fsys fs.FS, name string, size int) {
 	}
 }
 
-// SparseFiles tests erofs sparse/hole chunk handling. Files contain large
+// verifyReadAt checks a file's data via io.ReaderAt at various offsets.
+func verifyReadAt(t testing.TB, fsys fs.FS, name string, size int) {
+	t.Helper()
+	f, err := fsys.Open(name)
+	if err != nil {
+		t.Errorf("open %s: %v", name, err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	ra, ok := f.(io.ReaderAt)
+	if !ok {
+		t.Errorf("%s: file does not implement io.ReaderAt", name)
+		return
+	}
+
+	// Full sequential read via ReadAt.
+	full := make([]byte, size)
+	n, err := ra.ReadAt(full, 0)
+	if n != size {
+		t.Errorf("%s: ReadAt(0) read %d bytes, want %d (err=%v)", name, n, size, err)
+		return
+	}
+	for i := range full {
+		if full[i] != byte(i%251) {
+			t.Errorf("%s: ReadAt full mismatch at offset %d: got %d, want %d", name, i, full[i], i%251)
+			return
+		}
+	}
+
+	// Partial reads at various offsets.
+	offsets := []int{0, 1, 4095, 4096, 4097, size / 2}
+	if size > 8192 {
+		offsets = append(offsets, 8192, size-4096, size-1)
+	}
+	for _, off := range offsets {
+		if off >= size {
+			continue
+		}
+		readLen := 4096
+		if off+readLen > size {
+			readLen = size - off
+		}
+		buf := make([]byte, readLen)
+		n, err := ra.ReadAt(buf, int64(off))
+		if n != readLen {
+			t.Errorf("%s: ReadAt(%d) read %d, want %d (err=%v)", name, off, n, readLen, err)
+			continue
+		}
+		if err != nil && err != io.EOF {
+			t.Errorf("%s: ReadAt(%d): %v", name, off, err)
+			continue
+		}
+		for i := range buf[:n] {
+			want := byte((off + i) % 251)
+			if buf[i] != want {
+				t.Errorf("%s: ReadAt(%d) mismatch at +%d: got %d, want %d", name, off, i, buf[i], want)
+				break
+			}
+		}
+	}
+
+	// Read past EOF.
+	buf := make([]byte, 1)
+	_, err = ra.ReadAt(buf, int64(size))
+	if err != io.EOF {
+		t.Errorf("%s: ReadAt(EOF) expected io.EOF, got %v", name, err)
+	}
+}
+
+// ReadAtSizes tests ReadAt on files of various sizes, including sizes
+// that span multiple erofs chunk boundaries.
+var ReadAtSizes TestCase = &testCase{
+	tar: func() WriterToTar {
+		tc := TarContext{}.WithModTime(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+		return TarAll(
+			tc.File("/tiny.bin", generateContent(42), 0644),
+			tc.File("/one-block.bin", generateContent(4096), 0644),
+			tc.File("/cross-block.bin", generateContent(4097), 0644),
+			tc.File("/multi-block.bin", generateContent(1024*1024), 0644),
+			tc.File("/large.bin", generateContent(5*1024*1024+37), 0644),
+		)
+	},
+	verify: func(t testing.TB, fsys fs.FS) {
+		t.Helper()
+		verifyReadAt(t, fsys, "tiny.bin", 42)
+		verifyReadAt(t, fsys, "one-block.bin", 4096)
+		verifyReadAt(t, fsys, "cross-block.bin", 4097)
+		verifyReadAt(t, fsys, "multi-block.bin", 1024*1024)
+		verifyReadAt(t, fsys, "large.bin", 5*1024*1024+37)
+	},
+}
+
 // zero regions that mkfs.erofs --chunksize optimizes into null chunk entries.
 // The reader must return zeros for these holes. The tar content uses regular
 // (non-sparse) entries with zero-filled data — mkfs.erofs detects the zeros
